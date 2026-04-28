@@ -83,3 +83,16 @@ python3 tools/client_daemon.py get C:\\temp\\remote.bin ./copy.bin
 See [docs/usage.md](/home/kreijstal/git/reactos-luagent/docs/usage.md) for the
 practical operator workflow, including `tool.run`, debug ops, and port relay
 usage.
+
+## GitHub Run Monitor
+
+For long CI or release jobs, there is a small watcher at
+[tools/gh_run_monitor.py](/home/kreijstal/git/reactos-luagent/tools/gh_run_monitor.py).
+It uses the GitHub CLI and only prints changes in run, job, and step state.
+
+Example:
+
+```bash
+python3 tools/gh_run_monitor.py --run-id 24341452506 --fail-on-unsuccessful
+python3 tools/gh_run_monitor.py --workflow Release --event workflow_dispatch
+```

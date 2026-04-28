@@ -11,6 +11,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <uv.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <windows.h>
+#endif
+
+static void trace_msg(const char *msg)
+{
+#ifdef _WIN32
+    OutputDebugStringA(msg);
+#else
+    (void) msg;
+#endif
+}
 
 struct server_state {
     uv_loop_t *loop;
@@ -30,6 +43,11 @@ static void read_cb(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf)
 {
     struct session *client = (struct session *) stream->data;
     size_t offset = 0;
+    char dbg[128];
+
+    snprintf(dbg, sizeof(dbg), "luagent: read_cb nread=%ld rx_used=%lu\n",
+             (long) nread, (unsigned long) (client != NULL ? client->rx_used : 0));
+    trace_msg(dbg);
 
     if (nread < 0) {
         if (nread != UV_EOF) {
@@ -113,6 +131,8 @@ static void on_new_connection(uv_stream_t *server, int status)
     struct session *session;
     int rc;
 
+    trace_msg("luagent: on_new_connection enter\n");
+
     if (status < 0) {
         diag_log(DIAG_LEVEL_WARN, "net", NULL, 0,
             "accept failed err=%s", uv_strerror(status));
@@ -154,6 +174,8 @@ static void on_new_connection(uv_stream_t *server, int status)
         return;
     }
 
+    trace_msg("luagent: uv_accept ok\n");
+
     rc = session_start_timers(session);
     if (rc != 0) {
         diag_log(DIAG_LEVEL_ERROR, "timer", session, 0,
@@ -164,6 +186,9 @@ static void on_new_connection(uv_stream_t *server, int status)
 
     diag_log(DIAG_LEVEL_INFO, "net", session, 0, "accepted");
     rc = uv_read_start((uv_stream_t *) &session->tcp, alloc_cb, read_cb);
+    if (rc == 0) {
+        trace_msg("luagent: uv_read_start ok\n");
+    }
 
     if (rc != 0) {
         diag_log(DIAG_LEVEL_ERROR, "net", session, 0,
@@ -208,6 +233,81 @@ int server_run(const char *bind_host, int port)
 
     rc = uv_tcp_bind(&state.listener, (const struct sockaddr *) &addr, 0);
     if (rc != 0) {
+#ifdef _WIN32
+        int wsa = WSAGetLastError();
+        char msg[192];
+        _snprintf(msg, sizeof(msg),
+                  "luagent: uv_tcp_bind %s:%d -> rc=%d (%s) WSA=%d\n",
+                  bind_host, port, rc, uv_strerror(rc), wsa);
+        msg[sizeof(msg) - 1] = '\0';
+        OutputDebugStringA(msg);
+        /* Step-by-step probe of libuv's socket setup path to pinpoint which
+         * call returns ERROR_INVALID_PARAMETER. Emits one line per step so we
+         * can read the exact failure from the serial debug log. */
+        SOCKET probe = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (probe != INVALID_SOCKET) {
+            int step_rc;
+            DWORD step_err;
+            u_long nonblock = 1;
+
+            step_rc = ioctlsocket(probe, FIONBIO, &nonblock);
+            _snprintf(msg, sizeof(msg),
+                      "luagent: step ioctlsocket(FIONBIO) -> %d WSA=%d\n",
+                      step_rc, step_rc == 0 ? 0 : WSAGetLastError());
+            msg[sizeof(msg) - 1] = '\0';
+            OutputDebugStringA(msg);
+
+            step_rc = SetHandleInformation((HANDLE) probe, HANDLE_FLAG_INHERIT, 0);
+            step_err = GetLastError();
+            _snprintf(msg, sizeof(msg),
+                      "luagent: step SetHandleInformation -> %d err=%lu\n",
+                      step_rc, step_err);
+            msg[sizeof(msg) - 1] = '\0';
+            OutputDebugStringA(msg);
+
+            HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+            HANDLE r = iocp != NULL
+                ? CreateIoCompletionPort((HANDLE) probe, iocp, (ULONG_PTR) probe, 0)
+                : NULL;
+            step_err = GetLastError();
+            _snprintf(msg, sizeof(msg),
+                      "luagent: step CreateIoCompletionPort -> %p err=%lu\n",
+                      (void *) r, step_err);
+            msg[sizeof(msg) - 1] = '\0';
+            OutputDebugStringA(msg);
+
+            SetLastError(0);
+            step_rc = SetFileCompletionNotificationModes(
+                (HANDLE) probe,
+                FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE);
+            step_err = GetLastError();
+            _snprintf(msg, sizeof(msg),
+                      "luagent: step SetFileCompletionNotificationModes -> %d err=%lu\n",
+                      step_rc, step_err);
+            msg[sizeof(msg) - 1] = '\0';
+            OutputDebugStringA(msg);
+
+            if (iocp) CloseHandle(iocp);
+
+            int on = 1;
+            step_rc = setsockopt(probe, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                                 (const char *) &on, sizeof(on));
+            _snprintf(msg, sizeof(msg),
+                      "luagent: step setsockopt SO_EXCLUSIVEADDRUSE -> %d WSA=%d\n",
+                      step_rc, step_rc == 0 ? 0 : WSAGetLastError());
+            msg[sizeof(msg) - 1] = '\0';
+            OutputDebugStringA(msg);
+
+            int pr = bind(probe, (const struct sockaddr *) &addr, sizeof(addr));
+            _snprintf(msg, sizeof(msg),
+                      "luagent: step raw bind -> %d WSA=%d\n",
+                      pr, pr == 0 ? 0 : WSAGetLastError());
+            msg[sizeof(msg) - 1] = '\0';
+            OutputDebugStringA(msg);
+
+            closesocket(probe);
+        }
+#endif
         diag_log(DIAG_LEVEL_ERROR, "net", NULL, 0,
             "uv_tcp_bind failed err=%s", uv_strerror(rc));
         lua_engine_close(&state.lua);

@@ -53,7 +53,7 @@ target_link_libraries(luagent PRIVATE
 target_compile_definitions(luagent PRIVATE _XOPEN_SOURCE=700)
 
 if (WIN32)
-    target_link_libraries(luagent PRIVATE ws2_32 iphlpapi userenv)
+    target_link_libraries(luagent PRIVATE ws2_32 iphlpapi userenv dbghelp psapi)
 endif ()
 
 if (LUAGENT_BUILD_TESTS)

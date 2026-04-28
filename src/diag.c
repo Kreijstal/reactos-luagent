@@ -15,6 +15,7 @@
 
 #ifdef _WIN32
 #include <process.h>
+#include <windows.h>
 #define diag_getpid _getpid
 #else
 #include <unistd.h>
@@ -167,6 +168,9 @@ void diag_log(enum diag_level level, const char *subsystem,
         subsystem != NULL ? subsystem : "misc", msg);
 
     fputs(line, stderr);
+#ifdef _WIN32
+    OutputDebugStringA(line);
+#endif
     rotate_logs_if_needed(strlen(line));
     ensure_log_file();
     if (g_diag.file != NULL) {

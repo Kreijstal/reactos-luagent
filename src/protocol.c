@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 const char *protocol_type_name(uint8_t type)
 {
@@ -61,6 +64,17 @@ int protocol_handle_control(struct session *session, struct lua_engine *engine,
 {
     char *payload_copy;
 
+#ifdef _WIN32
+    {
+        char dbg[128];
+        snprintf(dbg, sizeof(dbg),
+            "luagent: protocol type=%u req=%lu len=%lu\n",
+            (unsigned int) type, (unsigned long) req_id,
+            (unsigned long) payload_len);
+        OutputDebugStringA(dbg);
+    }
+#endif
+
     switch (type) {
     case FRAME_PUT_CHUNK:
         return transfer_handle_put_chunk(session, req_id, payload, payload_len);
@@ -82,6 +96,9 @@ int protocol_handle_control(struct session *session, struct lua_engine *engine,
 
     switch (type) {
     case FRAME_HELLO:
+#ifdef _WIN32
+        OutputDebugStringA("luagent: sending HELLO ACK\n");
+#endif
         free(payload_copy);
         return session_send_text(session, FRAME_ACK, req_id,
             "status=ok\nmessage=hello");
