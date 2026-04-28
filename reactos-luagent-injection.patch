@@ -1,21 +1,32 @@
 diff --git a/boot/CMakeLists.txt b/boot/CMakeLists.txt
-index 203ae0a0860..420c9b281a4 100644
+index 203ae0a0860..dd9c48d8db0 100644
 --- a/boot/CMakeLists.txt
 +++ b/boot/CMakeLists.txt
-@@ -7,3 +7,33 @@ add_subdirectory(rtl)
+@@ -7,3 +7,44 @@ add_subdirectory(rtl)
  
  add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/remaster.cmd DESTINATION loader NO_CAB NOT_IN_HYBRIDCD FOR bootcd livecd hybridcd)
  add_cd_file(FILE ${CMAKE_CURRENT_SOURCE_DIR}/remaster.sh DESTINATION loader NO_CAB NOT_IN_HYBRIDCD FOR bootcd livecd hybridcd)
 +
 +if(REACTOS_LUAGENT_DIR)
++    set(_luagent_bin_dir "${REACTOS_LUAGENT_DIR}")
++    if(EXISTS "${REACTOS_LUAGENT_DIR}/build-wine/luagent.exe")
++        set(_luagent_bin_dir "${REACTOS_LUAGENT_DIR}/build-wine")
++    endif()
++
 +    foreach(_luagent_exe hello.exe luagent.exe)
-+        if(EXISTS "${REACTOS_LUAGENT_DIR}/${_luagent_exe}")
++        if(EXISTS "${_luagent_bin_dir}/${_luagent_exe}")
++            add_cd_file(FILE "${_luagent_bin_dir}/${_luagent_exe}"
++                        DESTINATION reactos/system32 NO_CAB FOR bootcd livecd hybridcd)
++        elseif(EXISTS "${REACTOS_LUAGENT_DIR}/${_luagent_exe}")
 +            add_cd_file(FILE "${REACTOS_LUAGENT_DIR}/${_luagent_exe}"
 +                        DESTINATION reactos/system32 NO_CAB FOR bootcd livecd hybridcd)
 +        endif()
 +    endforeach()
 +    foreach(_luagent_dll lua54.dll libuv-1.dll)
-+        if(EXISTS "${REACTOS_LUAGENT_DIR}/${_luagent_dll}")
++        if(EXISTS "${_luagent_bin_dir}/${_luagent_dll}")
++            add_cd_file(FILE "${_luagent_bin_dir}/${_luagent_dll}"
++                        DESTINATION reactos/system32 NO_CAB FOR bootcd livecd hybridcd)
++        elseif(EXISTS "${REACTOS_LUAGENT_DIR}/${_luagent_dll}")
 +            add_cd_file(FILE "${REACTOS_LUAGENT_DIR}/${_luagent_dll}"
 +                        DESTINATION reactos/system32 NO_CAB FOR bootcd livecd hybridcd)
 +        endif()
