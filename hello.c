@@ -1009,33 +1009,48 @@ static void start_luagent(unsigned short port)
     CloseHandle(pi.hProcess);
 }
 
+/* Hard upper bound on a single command's runtime. pacman -Syu over a
+ * slow mirror can comfortably take a minute; give it five. */
+#define HELLO_RUN_CMD_TIMEOUT_MS  (5 * 60 * 1000)
+
 static void run_cmd(const char *line)
 {
     SECURITY_ATTRIBUTES sa;
-    HANDLE hRd, hWr, hNul;
+    HANDLE hOutR = INVALID_HANDLE_VALUE, hOutW = INVALID_HANDLE_VALUE;
+    HANDLE hInR  = INVALID_HANDLE_VALUE, hInW  = INVALID_HANDLE_VALUE;
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     char cmd[600];
+    DWORD start_tick;
 
     ZeroMemory(&sa, sizeof(sa));
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
 
-    if (!CreatePipe(&hRd, &hWr, &sa, 0)) {
-        tx_write("CreatePipe failed\r\n");
+    /* Output: child writes stdout/stderr → parent forwards to COM2. */
+    if (!CreatePipe(&hOutR, &hOutW, &sa, 0)) {
+        tx_write("CreatePipe(out) failed\r\n");
         return;
     }
-    SetHandleInformation(hRd, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(hOutR, HANDLE_FLAG_INHERIT, 0);
 
-    hNul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ,
-                       &sa, OPEN_EXISTING, 0, NULL);
+    /* Input: parent writes (from COM2) → child reads stdin. Without this
+     * the child gets NUL on stdin and can't be driven interactively
+     * (e.g. pacman's "Proceed? [Y/n]" prompt). */
+    if (!CreatePipe(&hInR, &hInW, &sa, 0)) {
+        tx_write("CreatePipe(in) failed\r\n");
+        CloseHandle(hOutR);
+        CloseHandle(hOutW);
+        return;
+    }
+    SetHandleInformation(hInW, HANDLE_FLAG_INHERIT, 0);
 
     ZeroMemory(&si, sizeof(si));
     si.cb         = sizeof(si);
     si.dwFlags    = STARTF_USESTDHANDLES;
-    si.hStdOutput = hWr;
-    si.hStdError  = hWr;
-    si.hStdInput  = hNul;
+    si.hStdOutput = hOutW;
+    si.hStdError  = hOutW;
+    si.hStdInput  = hInR;
 
     ZeroMemory(&pi, sizeof(pi));
 
@@ -1050,36 +1065,109 @@ static void run_cmd(const char *line)
             _snprintf(err, sizeof(err), "exec failed (%lu): %s\r\n",
                       GetLastError(), line);
             tx_write(err);
-            CloseHandle(hWr);
-            CloseHandle(hNul);
-            CloseHandle(hRd);
+            CloseHandle(hOutW);
+            CloseHandle(hInR);
+            CloseHandle(hOutR);
+            CloseHandle(hInW);
             return;
         }
     }
 
-    CloseHandle(hWr);
-    CloseHandle(hNul);
+    /* Parent doesn't need its copies of the child-side handles. */
+    CloseHandle(hOutW);
+    CloseHandle(hInR);
 
-    /* Drain pipe and wait for process concurrently.
-     * Use a thread to drain stdout so the pipe doesn't fill up
-     * and block the child, while we wait on the process handle. */
+    /* Spawn output drain thread so the child's stdout pipe never fills
+     * up and stalls it. Existing thread reads hOutR until EOF. */
     {
-        HANDLE hDrain = CreateThread(NULL, 0, pipe_output, hRd, 0, NULL);
+        HANDLE hDrain = CreateThread(NULL, 0, pipe_output, hOutR, 0, NULL);
 
-        if (WaitForSingleObject(pi.hProcess, 10000) == WAIT_TIMEOUT) {
-            tx_write("\r\n[timeout - killed]\r\n");
-            TerminateProcess(pi.hProcess, 1);
+        /* Forward COM2 input to the child's stdin while it runs. COM2
+         * has ReadTotalTimeoutConstant=500ms (see init_com2), so each
+         * ReadFile returns within ~500ms regardless of activity. That
+         * lets us cooperatively poll for child exit without spawning
+         * yet another thread. */
+        start_tick = GetTickCount();
+        /* repl_readline returned on \r; the paired \n is still queued
+         * on COM2.  Eat at most one leading \n so it isn't fed to the
+         * child as a spurious empty line ahead of any real input. */
+        {
+            BOOL skip_pair_newline = TRUE;
+            for (;;) {
+                DWORD wait;
+                char rxbuf[64];
+                char xlated[64];
+                DWORD nread = 0;
+                DWORD nwritten;
+                DWORD i, k;
+                BOOL saw_cr = FALSE;
+
+                wait = WaitForSingleObject(pi.hProcess, 0);
+                if (wait != WAIT_TIMEOUT)
+                    break;
+                if (GetTickCount() - start_tick >= HELLO_RUN_CMD_TIMEOUT_MS) {
+                    tx_write("\r\n[timeout - killed]\r\n");
+                    TerminateProcess(pi.hProcess, 1);
+                    break;
+                }
+                if (InterlockedCompareExchange(&gKeepRunning, 0, 0) == 0) {
+                    TerminateProcess(pi.hProcess, 1);
+                    break;
+                }
+
+                if (!ReadFile(hIn, rxbuf, sizeof(rxbuf), &nread, NULL) || nread == 0)
+                    continue;
+
+                {
+                    DWORD off = 0;
+                    if (skip_pair_newline) {
+                        if (rxbuf[0] == '\n') {
+                            off = 1;
+                        }
+                        skip_pair_newline = FALSE;
+                    }
+                    if (off >= nread)
+                        continue;
+                    /* Echo back to COM2 for visibility. */
+                    tx_writebuf(rxbuf + off, nread - off);
+                    /* Translate \r → \n and forward the chunk in one
+                     * batched WriteFile so the child's ReadFile sees the
+                     * full line atomically. */
+                    k = 0;
+                    for (i = off; i < nread; i++) {
+                        char c = rxbuf[i];
+                        if (c == '\r') {
+                            xlated[k++] = '\n';
+                            tx_write("\r\n");
+                            saw_cr = TRUE;
+                        } else if (c == '\n' && saw_cr) {
+                            saw_cr = FALSE;
+                        } else {
+                            xlated[k++] = c;
+                            saw_cr = FALSE;
+                        }
+                    }
+                    if (k > 0)
+                        WriteFile(hInW, xlated, k, &nwritten, NULL);
+                }
+            }
         }
-        /* Process exited (or killed) — pipe write end is now closed,
-         * so pipe_output's ReadFile will return FALSE and the thread exits. */
+        /* EOF the child's stdin in case it's still in a blocking read,
+         * then drain remaining stdout. */
+        CloseHandle(hInW);
+        hInW = INVALID_HANDLE_VALUE;
+
         if (hDrain) {
             WaitForSingleObject(hDrain, 3000);
             CloseHandle(hDrain);
         }
     }
+
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-    CloseHandle(hRd);
+    CloseHandle(hOutR);
+    if (hInW != INVALID_HANDLE_VALUE)
+        CloseHandle(hInW);
 }
 
 /* Handle shell builtins. Returns TRUE if handled. */
