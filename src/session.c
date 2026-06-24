@@ -10,8 +10,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 static uint64_t g_next_session_id = 1u;
+
+static void session_trace(const char *msg)
+{
+#ifdef _WIN32
+    OutputDebugStringA(msg);
+#else
+    (void) msg;
+#endif
+}
+
+static void session_tracef(const char *fmt, ...)
+{
+#ifdef _WIN32
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    buf[sizeof(buf) - 1] = '\0';
+    OutputDebugStringA(buf);
+#else
+    (void) fmt;
+#endif
+}
 
 struct write_req {
     uv_write_t req;
@@ -22,24 +49,50 @@ struct write_req {
 static void on_write_done(uv_write_t *req, int status)
 {
     struct write_req *write_req = (struct write_req *) req;
+    struct session *session = write_req->session;
 
-    if (status < 0) {
-        diag_log(DIAG_LEVEL_WARN, "net", write_req->session, 0,
-            "write failed err=%s", uv_strerror(status));
-    }
-
-    if (write_req->session != NULL &&
-            write_req->session->pending_write_bytes >= write_req->buf.len) {
-        write_req->session->pending_write_bytes -= write_req->buf.len;
+    if (session != NULL &&
+            session->pending_write_bytes >= write_req->buf.len) {
+        session->pending_write_bytes -= write_req->buf.len;
     }
 
     free(write_req->buf.base);
     free(write_req);
+
+    if (status < 0) {
+        diag_log(DIAG_LEVEL_WARN, "net", session, 0,
+            "write failed err=%s action=close", uv_strerror(status));
+        /* A failed write means the peer is gone or the stream is broken.
+         * Tear the session down so the accept loop and event loop are not
+         * left spinning on a dead stream (repeatedly re-issuing heartbeats
+         * and transfer chunks that all fail the same way). session_close()
+         * is idempotent, so multiple in-flight write_reqs failing together
+         * collapse into a single teardown. */
+        session_close(session);
+    }
+}
+
+/* libuv's uv__run_closing_handles iterates its `closing_handles` queue and
+ * dispatches close_cbs while holding pointers into each handle. If we free
+ * the surrounding session struct (and therefore the inlined uv_tcp_t /
+ * uv_timer_t storage) inside an on_close_done callback, libuv's continued
+ * traversal of that queue dereferences freed memory and jumps to garbage.
+ * Defer the actual free to the next loop iteration via uv_async_t — by then
+ * uv__run_closing_handles is done with all handles owned by this session. */
+static void deferred_free_cb(uv_async_t *async)
+{
+    struct session *session = (struct session *) async->data;
+    free(session->rx_buf);
+    free(session);
+    uv_close((uv_handle_t *) async, (uv_close_cb) free);
 }
 
 static void maybe_free_session(struct session *session)
 {
+    uv_async_t *async;
+
     if (session == NULL) {
+        session_trace("luagent: maybe_free_session(NULL)\n");
         return;
     }
 
@@ -55,6 +108,17 @@ static void maybe_free_session(struct session *session)
         portfwd_close_session(session->engine, session);
     }
 
+    /* Defer the free past the current loop iteration. */
+    async = (uv_async_t *) malloc(sizeof(*async));
+    if (async != NULL && session->loop != NULL &&
+            uv_async_init(session->loop, async, deferred_free_cb) == 0) {
+        async->data = session;
+        uv_async_send(async);
+        return;
+    }
+
+    /* Fallback: no loop (e.g. early failure path) — free synchronously. */
+    free(async);
     free(session->rx_buf);
     free(session);
 }
@@ -224,12 +288,21 @@ int session_send_frame(struct session *session, uint8_t type, uint32_t req_id,
     diag_wire_tx(session, type, req_id, payload_len, write_req->buf.base, write_req->buf.len);
     session->last_tx_ms = util_now_ms();
     session->pending_write_bytes += write_req->buf.len;
-    if (uv_write(&write_req->req, (uv_stream_t *) &session->tcp,
-            &write_req->buf, 1, on_write_done) != 0) {
-        session->pending_write_bytes -= write_req->buf.len;
-        free(write_req->buf.base);
-        free(write_req);
-        return -1;
+    {
+        int wr = uv_write(&write_req->req, (uv_stream_t *) &session->tcp,
+            &write_req->buf, 1, on_write_done);
+        if (wr != 0) {
+            session->pending_write_bytes -= write_req->buf.len;
+            free(write_req->buf.base);
+            free(write_req);
+            /* A synchronous uv_write failure (e.g. the underlying send()
+             * returned WSAEINVAL/WSAECONNRESET) leaves the stream dead; on
+             * error uv_write never calls on_write_done, so close here too. */
+            diag_log(DIAG_LEVEL_WARN, "net", session, req_id,
+                "uv_write failed err=%s action=close", uv_strerror(wr));
+            session_close(session);
+            return -1;
+        }
     }
 
     return 0;
