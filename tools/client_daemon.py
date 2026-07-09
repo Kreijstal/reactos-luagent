@@ -50,12 +50,20 @@ def recv_exact(sock, n):
     return out
 
 
+MAX_FRAME_BYTES = 16 * 1024 * 1024
+
+
 def decode_frame(sock):
     hdr = recv_exact(sock, 14)
     if hdr[:4] != MAGIC:
         raise RuntimeError("bad magic")
     msg_type = hdr[4]
     req_id, length = struct.unpack("<II", hdr[6:14])
+    # A desynced stream can decode a bogus, huge length; without a cap the
+    # reader would block forever in recv_exact waiting for bytes that never
+    # arrive. Treat an implausible length as a fatal framing error instead.
+    if length > MAX_FRAME_BYTES:
+        raise RuntimeError(f"frame too large: {length}")
     payload = recv_exact(sock, length)
     return msg_type, req_id, payload
 
@@ -80,17 +88,56 @@ class AgentConnection:
     def __init__(self, host, port):
         self.host = host
         self.port = port
-        self.sock = socket.create_connection((host, port), timeout=5)
+        self.sock = None
         self.sock_lock = threading.Lock()
         self.req_lock = threading.Lock()
+        self.conn_lock = threading.Lock()
         self.next_req_id = 1000
         self.pending = {}
         self.streams = {}
+        # A single condition guards pending/streams and is notified both on new
+        # frames and when the reader dies, so every waiter (request, get_file,
+        # collect_stream) wakes immediately instead of spinning to its timeout.
         self.stream_cond = threading.Condition()
+        self.running = False
+        self.dead_error = None
+        self.reader = None
+        self._connect()
+
+    def _connect(self):
+        sock = socket.create_connection((self.host, self.port), timeout=10)
+        self.sock = sock
+        self.pending = {}
+        self.streams = {}
+        self.dead_error = None
+        # Bounded timeout only for the synchronous HELLO handshake so a wedged
+        # agent can't hang us forever here...
+        sock.settimeout(10)
+        self._hello()
+        # ...then switch to fully blocking. The reader thread does blocking
+        # reads; the agent's own heartbeat/idle logic governs liveness. A
+        # leftover recv timeout (the original bug) would fire on the first idle
+        # gap and silently kill the reader, permanently wedging the daemon.
+        sock.settimeout(None)
         self.running = True
         self.reader = threading.Thread(target=self._reader, daemon=True)
-        self._hello()
         self.reader.start()
+
+    def reconnect(self):
+        """Re-establish a dead connection (new session + HELLO). Idempotent."""
+        with self.conn_lock:
+            if self.running:
+                return
+            try:
+                if self.sock is not None:
+                    self.sock.close()
+            except OSError:
+                pass
+            self._connect()
+
+    def ensure_connected(self):
+        if not self.running:
+            self.reconnect()
 
     def _hello(self):
         with self.sock_lock:
@@ -102,26 +149,49 @@ class AgentConnection:
     def close(self):
         self.running = False
         try:
-            self.sock.close()
+            if self.sock is not None:
+                self.sock.close()
         except OSError:
             pass
+        with self.stream_cond:
+            self.stream_cond.notify_all()
 
     def _reader(self):
+        err = None
         try:
             while self.running:
                 msg_type, req_id, payload = decode_frame(self.sock)
                 if msg_type == FRAME_PING:
-                    with self.sock_lock:
-                        self.sock.sendall(encode_frame(FRAME_PONG, req_id, b"status=ok"))
+                    try:
+                        with self.sock_lock:
+                            self.sock.sendall(encode_frame(FRAME_PONG, req_id, b"status=ok"))
+                    except OSError as exc:
+                        err = exc
+                        break
                     continue
-                if msg_type in (FRAME_STDOUT, FRAME_STDERR, FRAME_EXIT, FRAME_GET_CHUNK, FRAME_GET_END):
-                    with self.stream_cond:
+                with self.stream_cond:
+                    if msg_type in (FRAME_STDOUT, FRAME_STDERR, FRAME_EXIT,
+                                    FRAME_GET_CHUNK, FRAME_GET_END):
                         self.streams.setdefault(req_id, []).append((msg_type, payload))
-                        self.stream_cond.notify_all()
-                    continue
-                self.pending[req_id] = (msg_type, payload)
-        except Exception:
+                    else:
+                        self.pending[req_id] = (msg_type, payload)
+                    self.stream_cond.notify_all()
+        except Exception as exc:
+            err = exc
+        finally:
+            # The reader is the sole owner of the recv side; when it stops, the
+            # connection is dead. Record why, drop the socket (so it can't sit in
+            # CLOSE-WAIT), and wake every blocked caller so they fail fast with a
+            # real error instead of burning their full timeout.
             self.running = False
+            self.dead_error = err
+            try:
+                if self.sock is not None:
+                    self.sock.close()
+            except OSError:
+                pass
+            with self.stream_cond:
+                self.stream_cond.notify_all()
 
     def _next_req(self):
         with self.req_lock:
@@ -130,16 +200,24 @@ class AgentConnection:
             return req
 
     def request(self, msg_type, payload=b"", timeout=10):
+        if not self.running:
+            raise ConnectionError(f"agent connection is down: {self.dead_error}")
         req_id = self._next_req()
         with self.sock_lock:
             self.sock.sendall(encode_frame(msg_type, req_id, payload))
         deadline = time.time() + timeout
-        while time.time() < deadline:
-            if req_id in self.pending:
-                resp = self.pending.pop(req_id)
-                return req_id, resp[0], resp[1]
-            time.sleep(0.01)
-        raise TimeoutError("request timed out")
+        with self.stream_cond:
+            while True:
+                if req_id in self.pending:
+                    resp = self.pending.pop(req_id)
+                    return req_id, resp[0], resp[1]
+                if not self.running:
+                    raise ConnectionError(
+                        f"agent connection closed while waiting: {self.dead_error}")
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise TimeoutError("request timed out")
+                self.stream_cond.wait(timeout=remaining)
 
     def request_op(self, kv_items, timeout=10):
         return self.request(FRAME_OP, encode_kv(kv_items), timeout=timeout)
@@ -158,12 +236,18 @@ class AgentConnection:
                 self.sock.sendall(encode_frame(FRAME_PUT_CHUNK, req_id, data[off:off + 4096]))
             self.sock.sendall(encode_frame(FRAME_PUT_END, req_id, b""))
         deadline = time.time() + 10
-        while time.time() < deadline:
-            if req_id in self.pending:
-                msg_type, payload = self.pending.pop(req_id)
-                return {"type": msg_type, "payload": parse_kv(payload)}
-            time.sleep(0.01)
-        raise TimeoutError("PUT_END timed out")
+        with self.stream_cond:
+            while True:
+                if req_id in self.pending:
+                    msg_type, payload = self.pending.pop(req_id)
+                    return {"type": msg_type, "payload": parse_kv(payload)}
+                if not self.running:
+                    raise ConnectionError(
+                        f"agent connection closed during PUT: {self.dead_error}")
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise TimeoutError("PUT_END timed out")
+                self.stream_cond.wait(timeout=remaining)
 
     def get_file(self, remote_path, local_path):
         req_id, msg_type, payload = self.request(FRAME_GET_BEGIN, encode_kv({
@@ -179,6 +263,9 @@ class AgentConnection:
                 items = self.streams.get(req_id, [])
                 if items:
                     msg_type, payload = items.pop(0)
+                elif not self.running:
+                    raise ConnectionError(
+                        f"agent connection closed during GET: {self.dead_error}")
                 else:
                     self.stream_cond.wait(timeout=0.1)
                     continue
@@ -216,6 +303,10 @@ class AgentConnection:
                 items = self.streams.get(int(proc_id), [])
                 if items:
                     msg_type, payload = items.pop(0)
+                elif not self.running:
+                    # Connection died; return whatever was collected so far
+                    # rather than hang until the deadline.
+                    break
                 else:
                     self.stream_cond.wait(timeout=0.1)
                     continue
@@ -287,6 +378,10 @@ class ControlServer:
 
     def dispatch(self, request):
         cmd = request["cmd"]
+        # Transparently re-establish the agent session if the previous one was
+        # closed (idle reap, agent restart, transient). Without this a single
+        # session close would brick every future command.
+        self.agent.ensure_connected()
         if cmd == "status":
             _, msg_type, payload = self.agent.request_op({"name": "debug.stats"})
             return {"type": msg_type, "payload": parse_kv(payload)}
