@@ -17,6 +17,7 @@ struct proc_state {
     int active;
     int stdout_closed;
     int stderr_closed;
+    int reads_paused;
     uint32_t proc_id;
     uint64_t started_ms;
     uint64_t last_io_ms;
@@ -40,5 +41,8 @@ int proc_spawn_direct(struct session *session, const char *path,
 int proc_handle_spawn(struct session *session, uint32_t req_id, const char *payload);
 int proc_handle_kill(struct session *session, uint32_t req_id, const char *payload);
 void proc_check_timeouts(struct session *session, uint64_t now_ms);
+/* Backpressure hooks driven by the session's write queue. */
+void proc_on_write_drained(struct session *session);
+void proc_resume_reads(struct session *session);
 
 #endif

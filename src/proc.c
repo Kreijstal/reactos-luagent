@@ -16,6 +16,8 @@ struct proc_read_ctx {
     uint8_t frame_type;
 };
 
+static void proc_pause_reads(struct session *session, struct proc_state *proc);
+
 static const char *kv_value(const char *payload, const char *key)
 {
     size_t key_len;
@@ -144,6 +146,7 @@ static void proc_reset(struct proc_state *proc)
     proc->timeout_ms = 0;
     proc->idle_timeout_ms = 0;
     proc->kill_reason = PROC_KILL_NONE;
+    proc->reads_paused = 0;
     memset(&proc->options, 0, sizeof(proc->options));
     memset(proc->stdio, 0, sizeof(proc->stdio));
     free(proc->file);
@@ -182,6 +185,10 @@ static void read_cb(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf)
         ctx->proc->last_io_ms = util_now_ms();
         session_send_frame(ctx->session, ctx->frame_type, ctx->proc->proc_id,
             buf->base, (size_t) nread);
+        if (!ctx->session->closed &&
+                ctx->session->pending_write_bytes >= LUAGENT_WRITE_HIGH_WATER) {
+            proc_pause_reads(ctx->session, ctx->proc);
+        }
     } else if (nread < 0) {
         struct proc_state *proc = ctx->proc;
         struct session *session = ctx->session;
@@ -197,6 +204,74 @@ static void read_cb(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf)
     }
 
     free(buf->base);
+}
+
+/* A child can write to its pipes far faster than the peer drains the socket --
+ * a few hundred kilobytes of stdout arrive within a single event loop turn.
+ * With nothing throttling the pipe reads, session->pending_write_bytes grows
+ * until session_send_frame() trips LUAGENT_MAX_WRITE_QUEUE_BYTES and hangs up
+ * on a client that was reading as fast as it could. Stop reading instead, and
+ * let the pipe's own buffer push back on the child until the socket catches
+ * up. */
+static void proc_pause_reads(struct session *session, struct proc_state *proc)
+{
+    if (proc->reads_paused || proc->proc_id == 0) {
+        return;
+    }
+
+    if (!proc->stdout_closed) {
+        uv_read_stop((uv_stream_t *) &proc->stdout_pipe);
+    }
+    if (!proc->stderr_closed) {
+        uv_read_stop((uv_stream_t *) &proc->stderr_pipe);
+    }
+    proc->reads_paused = 1;
+    diag_log(DIAG_LEVEL_DEBUG, "proc", session, proc->proc_id,
+        "backpressure pause pending=%llu high=%u",
+        (unsigned long long) session->pending_write_bytes,
+        (unsigned int) LUAGENT_WRITE_HIGH_WATER);
+}
+
+void proc_resume_reads(struct session *session)
+{
+    struct proc_state *proc;
+
+    if (session == NULL) {
+        return;
+    }
+
+    proc = &session->proc;
+    if (!proc->reads_paused) {
+        return;
+    }
+
+    proc->reads_paused = 0;
+    /* The child never stopped producing while we were not listening, so the
+     * gap we introduced is ours, not the child's: don't let it count towards
+     * the idle timeout. */
+    proc->last_io_ms = util_now_ms();
+    if (!proc->stdout_closed) {
+        uv_read_start((uv_stream_t *) &proc->stdout_pipe, alloc_cb, read_cb);
+    }
+    if (!proc->stderr_closed) {
+        uv_read_start((uv_stream_t *) &proc->stderr_pipe, alloc_cb, read_cb);
+    }
+    diag_log(DIAG_LEVEL_DEBUG, "proc", session, proc->proc_id,
+        "backpressure resume pending=%llu",
+        (unsigned long long) session->pending_write_bytes);
+}
+
+void proc_on_write_drained(struct session *session)
+{
+    if (session == NULL || !session->proc.reads_paused) {
+        return;
+    }
+
+    if (session->pending_write_bytes > LUAGENT_WRITE_LOW_WATER) {
+        return;
+    }
+
+    proc_resume_reads(session);
 }
 
 static void proc_exit_cb(uv_process_t *process, int64_t exit_status, int term_signal)
@@ -541,7 +616,10 @@ void proc_check_timeouts(struct session *session, uint64_t now_ms)
         return;
     }
 
-    if (proc->idle_timeout_ms > 0 &&
+    /* While reads are paused for backpressure we are deliberately not listening,
+     * so a stale last_io_ms says nothing about the child. Only the overall
+     * timeout above applies until the socket drains. */
+    if (proc->idle_timeout_ms > 0 && !proc->reads_paused &&
             now_ms - proc->last_io_ms >= proc->idle_timeout_ms) {
         proc->kill_reason = PROC_KILL_IDLE;
         diag_count_process_timeout(session);

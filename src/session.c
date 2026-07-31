@@ -59,6 +59,12 @@ static void on_write_done(uv_write_t *req, int status)
     free(write_req->buf.base);
     free(write_req);
 
+    /* The queue just shrank; if a producer was paused for backpressure this may
+     * be the drain that lets it start again. */
+    if (session != NULL && !session->closed) {
+        proc_on_write_drained(session);
+    }
+
     if (status < 0) {
         diag_log(DIAG_LEVEL_WARN, "net", session, 0,
             "write failed err=%s action=close", uv_strerror(status));
@@ -159,11 +165,20 @@ static void heartbeat_cb(uv_timer_t *timer)
         return;
     }
 
-    if (now_ms - session->last_tx_ms >= LUAGENT_HEARTBEAT_IDLE_MS) {
+    /* Probe whenever *either* direction has gone quiet. Gating the heartbeat on
+     * our own transmit activity alone was wrong: a session that is busy
+     * streaming a child's stdout is never tx-idle, so it never pings, so the
+     * peer -- which has nothing to say while it reads -- never refreshes
+     * last_rx_ms, and the idle check above kills a perfectly healthy client
+     * mid-stream. Pinging a quiet peer is what makes that check mean "the peer
+     * stopped answering" rather than "the peer stopped talking". */
+    if (now_ms - session->last_tx_ms >= LUAGENT_HEARTBEAT_IDLE_MS ||
+            now_ms - session->last_rx_ms >= LUAGENT_HEARTBEAT_IDLE_MS) {
         diag_count_heartbeat(session);
         diag_log(DIAG_LEVEL_DEBUG, "timer", session, 0,
-            "heartbeat send elapsed_ms=%llu threshold_ms=%u",
+            "heartbeat send tx_elapsed_ms=%llu rx_elapsed_ms=%llu threshold_ms=%u",
             (unsigned long long) (now_ms - session->last_tx_ms),
+            (unsigned long long) (now_ms - session->last_rx_ms),
             (unsigned int) LUAGENT_HEARTBEAT_IDLE_MS);
         session_send_text(session, FRAME_PING, session->next_req_id++, "status=ping");
     }
@@ -224,6 +239,12 @@ void session_close(struct session *session)
     session->closed = 1;
     diag_count_session_disconnect(session);
     diag_log(DIAG_LEVEL_INFO, "net", session, 0, "session close");
+    /* Nothing will drain the write queue any more, so a producer parked for
+     * backpressure would stay parked forever: its pipes would never reach EOF,
+     * never release their session references, and the child would block on a
+     * full pipe. Let it run to completion with its output discarded, which is
+     * what an unpaused child already does once the session is closed. */
+    proc_resume_reads(session);
     if (session->timer_started) {
         uv_timer_stop(&session->heartbeat_timer);
         uv_close((uv_handle_t *) &session->heartbeat_timer, on_close_done);

@@ -8,6 +8,14 @@
 
 #define LUAGENT_READ_CHUNK 4096u
 #define LUAGENT_MAX_WRITE_QUEUE_BYTES 262144u
+/* Flow control for producers that feed the socket faster than the peer drains
+ * it (a spawned child's stdout, above all). Once this much is queued we stop
+ * pulling from the producer, and we start again once the queue falls back to
+ * the low mark. The gap between the high mark and
+ * LUAGENT_MAX_WRITE_QUEUE_BYTES has to cover the reads already completed when
+ * we pause -- at most one maximum-size frame per pipe. */
+#define LUAGENT_WRITE_HIGH_WATER 65536u
+#define LUAGENT_WRITE_LOW_WATER 16384u
 #define LUAGENT_SESSION_IDLE_MS 15000u
 #define LUAGENT_HEARTBEAT_IDLE_MS 5000u
 #define LUAGENT_TRANSFER_IDLE_MS 20000u

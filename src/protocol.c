@@ -106,6 +106,11 @@ int protocol_handle_control(struct session *session, struct lua_engine *engine,
         free(payload_copy);
         return session_send_text(session, FRAME_PONG, req_id,
             "status=ok");
+    case FRAME_PONG:
+        /* Solicited by our own heartbeat: acknowledge silently. Answering the
+         * peer's reply with an "unsupported frame type" error is noise. */
+        free(payload_copy);
+        return 0;
     case FRAME_OP:
         if (lua_engine_dispatch(engine, session, req_id, payload_copy) != 0) {
             diag_count_protocol_error(session);
