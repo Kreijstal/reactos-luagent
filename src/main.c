@@ -1,13 +1,18 @@
 #include "server.h"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <windows.h>
 #include <iphlpapi.h>
 #include <ws2tcpip.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+/* Fallback for when 0.0.0.0 cannot be bound (seen on ReactOS): the first
+ * non-loopback IPv4 address of an adapter that is up. */
 static int choose_bind_host(char *host, size_t host_size)
 {
     IP_ADAPTER_ADDRESSES *addrs = NULL;
@@ -71,6 +76,16 @@ static int choose_bind_host(char *host, size_t host_size)
     free(addrs);
     return -1;
 }
+
+#else
+/* POSIX binds 0.0.0.0 reliably; there is no second address to try. */
+static int choose_bind_host(char *host, size_t host_size)
+{
+    (void) host;
+    (void) host_size;
+    return -1;
+}
+#endif
 
 #ifdef _WIN32
 /* Lua scripts are installed beside luagent.exe under system32\lua.  A Run
@@ -139,7 +154,7 @@ static LONG WINAPI luagent_unhandled_exception(EXCEPTION_POINTERS *ExceptionInfo
         address = ExceptionInfo->ExceptionRecord->ExceptionAddress;
     }
 
-    _snprintf(msg, sizeof(msg),
+    snprintf(msg, sizeof(msg),
               "luagent: unhandled exception code=0x%08lx address=%p\n",
               (unsigned long) code, address);
     msg[sizeof(msg) - 1] = '\0';
@@ -175,14 +190,14 @@ int main(int argc, char **argv)
             /* early_log, not stderr: as a GUI-subsystem image this process has
              * no stderr, and this is the one message that explains an instant
              * silent exit. */
-            _snprintf(logbuf, sizeof(logbuf), "luagent: invalid port: %s\n", argv[1]);
+            snprintf(logbuf, sizeof(logbuf), "luagent: invalid port: %s\n", argv[1]);
             logbuf[sizeof(logbuf) - 1] = '\0';
             early_log(logbuf);
             return 1;
         }
     }
 
-    _snprintf(logbuf, sizeof(logbuf), "luagent: server_run 0.0.0.0:%d\n", port);
+    snprintf(logbuf, sizeof(logbuf), "luagent: server_run 0.0.0.0:%d\n", port);
     logbuf[sizeof(logbuf) - 1] = '\0';
     early_log(logbuf);
 
@@ -190,8 +205,16 @@ int main(int argc, char **argv)
     if (rc == 0) {
         return 0;
     }
+    if (rc != SERVER_ERR_BIND) {
+        /* Not an address problem (e.g. lua/bootstrap.lua missing): binding a
+         * different address would fail the same way and hide the cause. */
+        snprintf(logbuf, sizeof(logbuf), "luagent: server_run failed rc=%d\n", rc);
+        logbuf[sizeof(logbuf) - 1] = '\0';
+        early_log(logbuf);
+        return 1;
+    }
 
-    _snprintf(logbuf, sizeof(logbuf),
+    snprintf(logbuf, sizeof(logbuf),
               "luagent: server_run 0.0.0.0 failed rc=%d, trying fallback\n", rc);
     logbuf[sizeof(logbuf) - 1] = '\0';
     early_log(logbuf);
@@ -201,12 +224,12 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    _snprintf(logbuf, sizeof(logbuf),
+    snprintf(logbuf, sizeof(logbuf),
               "luagent: fallback bind host=%s port=%d\n", bind_host, port);
     logbuf[sizeof(logbuf) - 1] = '\0';
     early_log(logbuf);
     rc = server_run(bind_host, port);
-    _snprintf(logbuf, sizeof(logbuf), "luagent: exit rc=%d\n", rc);
+    snprintf(logbuf, sizeof(logbuf), "luagent: exit rc=%d\n", rc);
     logbuf[sizeof(logbuf) - 1] = '\0';
     early_log(logbuf);
     return rc == 0 ? 0 : 1;
