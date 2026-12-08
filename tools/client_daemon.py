@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import base64
 import atexit
 import json
 import os
@@ -29,6 +30,7 @@ FRAME_STDOUT = 42
 FRAME_STDERR = 43
 FRAME_EXIT = 44
 FRAME_KILL = 45
+FRAME_STDIN = 41
 FRAME_PING = 50
 FRAME_PONG = 51
 
@@ -235,7 +237,7 @@ class AgentConnection:
             for off in range(0, len(data), 4096):
                 self.sock.sendall(encode_frame(FRAME_PUT_CHUNK, req_id, data[off:off + 4096]))
             self.sock.sendall(encode_frame(FRAME_PUT_END, req_id, b""))
-        deadline = time.time() + 10
+        deadline = time.time() + 300
         with self.stream_cond:
             while True:
                 if req_id in self.pending:
@@ -257,7 +259,7 @@ class AgentConnection:
         if msg_type == FRAME_ERROR:
             raise RuntimeError(parse_kv(payload))
         out = bytearray()
-        deadline = time.time() + 10
+        deadline = time.time() + 300
         while time.time() < deadline:
             with self.stream_cond:
                 items = self.streams.get(req_id, [])
@@ -285,6 +287,34 @@ class AgentConnection:
         if msg_type == FRAME_ERROR:
             raise RuntimeError(info)
         return info
+
+    def stdin(self, proc_id, data):
+        """Feed bytes to the child's stdin; empty data closes it (EOF).
+
+        FRAME_STDIN carries the proc_id as req_id, so the ACK comes back keyed
+        by proc_id -- route it through pending[] exactly like a request.
+        """
+        if not self.running:
+            raise ConnectionError(f"agent connection is down: {self.dead_error}")
+        proc_id = int(proc_id)
+        with self.sock_lock:
+            self.sock.sendall(encode_frame(FRAME_STDIN, proc_id, data))
+        deadline = time.time() + 10
+        with self.stream_cond:
+            while True:
+                if proc_id in self.pending:
+                    msg_type, payload = self.pending.pop(proc_id)
+                    info = parse_kv(payload)
+                    if msg_type == FRAME_ERROR:
+                        raise RuntimeError(info)
+                    return info
+                if not self.running:
+                    raise ConnectionError(
+                        f"agent connection closed while waiting: {self.dead_error}")
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise TimeoutError("STDIN ack timed out")
+                self.stream_cond.wait(timeout=remaining)
 
     def kill(self, proc_id):
         _, msg_type, resp = self.request(FRAME_KILL, encode_kv({"proc_id": proc_id}))
@@ -401,6 +431,9 @@ class ControlServer:
             )
         if cmd == "kill":
             return self.agent.kill(request["proc_id"])
+        if cmd == "stdin":
+            return self.agent.stdin(request["proc_id"],
+                                    base64.b64decode(request.get("data_b64", "")))
         if cmd == "wait-proc":
             return self.agent.collect_stream(request["proc_id"], timeout=request.get("timeout", 10))
         raise RuntimeError(f"unknown command: {cmd}")
@@ -497,6 +530,21 @@ def cmd_wait_proc(args):
     }), indent=2))
 
 
+def cmd_stdin(args):
+    # The data comes from a file or the CLI's own stdin, never from argv, so a
+    # secret never shows up in `ps` or shell history.
+    if args.eof:
+        data = b""
+    elif args.data_file:
+        data = Path(args.data_file).read_bytes()
+    else:
+        data = sys.stdin.buffer.read()
+    print(json.dumps(send_control(args.socket, {
+        "cmd": "stdin", "proc_id": args.proc_id,
+        "data_b64": base64.b64encode(data).decode("ascii"),
+    }), indent=2))
+
+
 def cmd_kill(args):
     print(json.dumps(send_control(args.socket, {
         "cmd": "kill", "proc_id": args.proc_id
@@ -554,6 +602,13 @@ def build_parser():
     waitp.add_argument("--timeout", type=int, default=10)
     waitp.add_argument("--socket", default=DEFAULT_SOCK)
     waitp.set_defaults(func=cmd_wait_proc)
+
+    stdin_p = sub.add_parser("stdin", help="write to a spawned process's stdin")
+    stdin_p.add_argument("proc_id", type=int)
+    stdin_p.add_argument("--data-file", help="bytes to send (default: read this CLI's stdin)")
+    stdin_p.add_argument("--eof", action="store_true", help="send EOF (close the child's stdin)")
+    stdin_p.add_argument("--socket", default=DEFAULT_SOCK)
+    stdin_p.set_defaults(func=cmd_stdin)
 
     kill = sub.add_parser("kill")
     kill.add_argument("proc_id", type=int)

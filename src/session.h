@@ -16,7 +16,7 @@
  * we pause -- at most one maximum-size frame per pipe. */
 #define LUAGENT_WRITE_HIGH_WATER 65536u
 #define LUAGENT_WRITE_LOW_WATER 16384u
-#define LUAGENT_SESSION_IDLE_MS 15000u
+#define LUAGENT_SESSION_IDLE_MS 120000u
 #define LUAGENT_HEARTBEAT_IDLE_MS 5000u
 #define LUAGENT_TRANSFER_IDLE_MS 20000u
 

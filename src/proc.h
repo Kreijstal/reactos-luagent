@@ -17,6 +17,7 @@ struct proc_state {
     int active;
     int stdout_closed;
     int stderr_closed;
+    int stdin_closed;
     int reads_paused;
     uint32_t proc_id;
     uint64_t started_ms;
@@ -29,7 +30,9 @@ struct proc_state {
     uv_stdio_container_t stdio[3];
     uv_pipe_t stdout_pipe;
     uv_pipe_t stderr_pipe;
+    uv_pipe_t stdin_pipe;
     char *file;
+    char *cwd;
     char **args;
 };
 
@@ -40,6 +43,8 @@ int proc_spawn_direct(struct session *session, const char *path,
     uint64_t idle_timeout_ms, uint32_t *proc_id_out);
 int proc_handle_spawn(struct session *session, uint32_t req_id, const char *payload);
 int proc_handle_kill(struct session *session, uint32_t req_id, const char *payload);
+/* FRAME_STDIN: req_id is the proc_id; a zero-length payload closes the child's stdin. */
+int proc_handle_stdin(struct session *session, uint32_t req_id, const char *payload, size_t payload_len);
 void proc_check_timeouts(struct session *session, uint64_t now_ms);
 /* Backpressure hooks driven by the session's write queue. */
 void proc_on_write_drained(struct session *session);

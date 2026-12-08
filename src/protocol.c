@@ -80,6 +80,8 @@ int protocol_handle_control(struct session *session, struct lua_engine *engine,
         return transfer_handle_put_chunk(session, req_id, payload, payload_len);
     case FRAME_PUT_END:
         return transfer_handle_put_end(session, req_id);
+    case FRAME_STDIN:
+        return proc_handle_stdin(session, req_id, payload, payload_len);
     default:
         break;
     }
@@ -107,8 +109,7 @@ int protocol_handle_control(struct session *session, struct lua_engine *engine,
         return session_send_text(session, FRAME_PONG, req_id,
             "status=ok");
     case FRAME_PONG:
-        /* Solicited by our own heartbeat: acknowledge silently. Answering the
-         * peer's reply with an "unsupported frame type" error is noise. */
+    case FRAME_ACK:
         free(payload_copy);
         return 0;
     case FRAME_OP:
