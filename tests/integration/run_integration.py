@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import shlex
 import socket
 import struct
 import subprocess
@@ -11,6 +12,39 @@ from pathlib import Path
 
 HOST = "127.0.0.1"
 PORT = 7010
+
+
+def server_prefix():
+    """Launcher for the agent binary, e.g. "wine" for a cross-built exe."""
+    return shlex.split(os.environ.get("LUAGENT_SERVER_PREFIX", ""))
+
+
+# The spawn tests need a child process that runs on the agent's target. The
+# build passes its own test child (tests/child/child.c) as argv[2]; without it
+# we fall back to the host Python, which only works for a native agent.
+CHILD = None
+
+
+def target_path(path):
+    """A host path as the agent sees it: wine maps the host root to Z:."""
+    if server_prefix() and not path[1:2] == ":":
+        return "Z:" + os.path.abspath(path).replace("/", "\\")
+    return path
+
+
+def child_payload(mode, arg=None):
+    if CHILD is not None:
+        argv = [CHILD, mode] + ([arg] if arg is not None else [])
+    else:
+        py = sys.executable
+        code = {
+            "outerr": "import sys; sys.stdout.write('out'); sys.stderr.write('err')",
+            "sleep": f"import time; time.sleep({arg} / 1000)",
+            "line": f"print({arg!r})",
+        }[mode]
+        argv = [py, "-c", code]
+    lines = [f"path={argv[0]}"] + [f"argv{i}={a}" for i, a in enumerate(argv)]
+    return "\n".join(lines) + "\n"
 
 
 def frame(msg_type, req_id, payload=b""):
@@ -38,7 +72,7 @@ def recv_frame(sock):
 
 
 def wait_port(port):
-    deadline = time.time() + 5
+    deadline = time.time() + 30  # wine cold start
     while time.time() < deadline:
         try:
             with socket.create_connection((HOST, port), timeout=0.2):
@@ -64,7 +98,7 @@ def expect(cond, message):
 
 
 def with_server(server_path):
-    proc = subprocess.Popen([server_path, str(PORT)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen([*server_prefix(), server_path, str(PORT)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         wait_port(PORT)
         return proc
@@ -282,11 +316,9 @@ def recv_until_exit(sock, proc_id, timeout=5):
 
 
 def test_process():
-    py = sys.executable
     with socket.create_connection((HOST, PORT), timeout=2) as s:
         payload = (
-            f"path={py}\nargv0={py}\nargv1=-c\n"
-            "argv2=import sys; sys.stdout.write('out'); sys.stderr.write('err')\n"
+            child_payload("outerr") +
             "timeout_ms=5000\nidle_timeout_ms=5000"
         ).encode()
         s.sendall(frame(40, 200, payload))
@@ -303,7 +335,7 @@ def test_process():
 
     with socket.create_connection((HOST, PORT), timeout=2) as s:
         payload = (
-            f"path={py}\nargv0={py}\nargv1=-c\nargv2=import time; time.sleep(30)\n"
+            child_payload("sleep", "30000") +
             "timeout_ms=10000\nidle_timeout_ms=10000"
         ).encode()
         s.sendall(frame(40, 201, payload))
@@ -318,7 +350,7 @@ def test_process():
 
     with socket.create_connection((HOST, PORT), timeout=2) as s:
         payload = (
-            f"path={py}\nargv0={py}\nargv1=-c\nargv2=import time; time.sleep(3)\n"
+            child_payload("sleep", "3000") +
             "timeout_ms=800\nidle_timeout_ms=5000"
         ).encode()
         s.sendall(frame(40, 203, payload))
@@ -330,11 +362,10 @@ def test_process():
 
 
 def test_tool_run():
-    py = sys.executable
     with socket.create_connection((HOST, PORT), timeout=2) as s:
         payload = (
-            f"name=tool.run\npath={py}\nargv0={py}\nargv1=-c\n"
-            "argv2=print('toolrun')\ntimeout_ms=5000\nidle_timeout_ms=5000"
+            "name=tool.run\n" + child_payload("line", "toolrun") +
+            "timeout_ms=5000\nidle_timeout_ms=5000"
         ).encode()
         s.sendall(frame(10, 210, payload))
         t, req, payload = recv_frame(s)
@@ -358,7 +389,10 @@ def test_heartbeat():
 
 
 def main():
+    global CHILD
     server_path = sys.argv[1]
+    if len(sys.argv) > 2:
+        CHILD = target_path(sys.argv[2])
     proc = with_server(server_path)
     try:
         test_basic()

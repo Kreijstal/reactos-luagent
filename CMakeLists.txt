@@ -67,6 +67,13 @@ if (WIN32)
     set_target_properties(luagent PROPERTIES WIN32_EXECUTABLE ON)
 endif ()
 
+# main() makes the executable's directory current and loads lua/bootstrap.lua
+# from there, so the build tree needs the scripts beside the binary too.
+add_custom_command(TARGET luagent POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        ${CMAKE_CURRENT_SOURCE_DIR}/lua $<TARGET_FILE_DIR:luagent>/lua
+)
+
 if (LUAGENT_BUILD_TESTS)
     enable_testing()
     add_executable(host_client tests/host_client/client.c)
@@ -81,16 +88,35 @@ if (LUAGENT_BUILD_TESTS)
         target_link_libraries(host_client PRIVATE ws2_32)
     endif ()
 
+    # Child process for the spawn tests, built for the agent's target.
+    add_executable(luagent_test_child tests/child/child.c)
+
+    # When cross-compiling, the tests launch the agent through the emulator
+    # (wine); the Python harness prepends LUAGENT_SERVER_PREFIX to its argv.
+    set(_luagent_test_env)
+    if (CMAKE_CROSSCOMPILING AND CMAKE_CROSSCOMPILING_EMULATOR)
+        list(JOIN CMAKE_CROSSCOMPILING_EMULATOR " " _luagent_prefix)
+        list(APPEND _luagent_test_env "LUAGENT_SERVER_PREFIX=${_luagent_prefix}")
+        if (LUAGENT_RUNTIME_DLL_DIR)
+            list(APPEND _luagent_test_env "WINEPATH=${LUAGENT_RUNTIME_DLL_DIR}")
+        endif ()
+        list(APPEND _luagent_test_env "WINEDEBUG=-all")
+    endif ()
+
     if (Python3_Interpreter_FOUND)
         add_test(NAME luagent_integration
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/run_integration.py
                 $<TARGET_FILE:luagent>
+                $<TARGET_FILE:luagent_test_child>
         )
         set_tests_properties(luagent_integration PROPERTIES
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            ENVIRONMENT "${_luagent_test_env}"
         )
-        if (UNIX)
+        # client_daemon.py talks to its CLI over a Unix socket: that is a
+        # property of the host running the test, not of the target.
+        if (CMAKE_HOST_UNIX)
             add_test(NAME luagent_client_daemon
                 COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/run_client_daemon.py
@@ -99,6 +125,7 @@ if (LUAGENT_BUILD_TESTS)
             )
             set_tests_properties(luagent_client_daemon PROPERTIES
                 WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                ENVIRONMENT "${_luagent_test_env}"
             )
         endif ()
     endif ()

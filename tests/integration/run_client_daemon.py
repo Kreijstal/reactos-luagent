@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -9,8 +10,13 @@ import time
 from pathlib import Path
 
 
+def server_prefix():
+    """Launcher for the agent binary, e.g. "wine" for a cross-built exe."""
+    return shlex.split(os.environ.get("LUAGENT_SERVER_PREFIX", ""))
+
+
 def wait_port(port):
-    deadline = time.time() + 5
+    deadline = time.time() + 30  # wine cold start
     while time.time() < deadline:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.2):
@@ -46,7 +52,7 @@ def main():
         except FileNotFoundError:
             pass
 
-    server = subprocess.Popen([server_path, str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    server = subprocess.Popen([*server_prefix(), server_path, str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         wait_port(port)
         daemon = subprocess.Popen([
