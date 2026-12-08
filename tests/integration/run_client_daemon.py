@@ -80,6 +80,29 @@ def main():
             get = run_cli(daemon_script, "get", str(dst), str(out), "--socket", sock_path)
             assert get["size"] == src.stat().st_size
             assert out.read_text() == src.read_text()
+
+            # A download bigger than LUAGENT_MAX_WRITE_QUEUE_BYTES (256 KB).
+            # The download used to be a blocking loop that queued every frame
+            # without returning to the event loop, so pending_write_bytes never
+            # drained and anything past the cap killed the session outright.
+            # The small round-trip above cannot see that, which is exactly how
+            # it shipped; keep a size that clears the cap several times over.
+            big_src = Path(tempfile.gettempdir()) / "luagent-clientd-big-src.bin"
+            big_dst = Path(tempfile.gettempdir()) / "luagent-clientd-big-dst.bin"
+            big_out = Path(tempfile.gettempdir()) / "luagent-clientd-big-out.bin"
+            big_bytes = os.urandom(1024 * 1024)
+            big_src.write_bytes(big_bytes)
+            for stale in (big_dst, big_out):
+                if stale.exists():
+                    stale.unlink()
+
+            put_big = run_cli(daemon_script, "put", str(big_src), str(big_dst),
+                              "--socket", sock_path)
+            assert put_big["payload"]["bytes"] == str(len(big_bytes))
+            get_big = run_cli(daemon_script, "get", str(big_dst), str(big_out),
+                              "--socket", sock_path)
+            assert get_big["size"] == len(big_bytes)
+            assert big_out.read_bytes() == big_bytes
         finally:
             daemon.terminate()
             daemon.wait(timeout=2)

@@ -63,6 +63,7 @@ static void on_write_done(uv_write_t *req, int status)
      * be the drain that lets it start again. */
     if (session != NULL && !session->closed) {
         proc_on_write_drained(session);
+        transfer_on_write_drained(session);
     }
 
     if (status < 0) {

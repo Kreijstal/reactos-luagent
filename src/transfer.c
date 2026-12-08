@@ -137,7 +137,10 @@ void transfer_reset(struct transfer_state *transfer)
     transfer->last_progress_ms = 0;
     transfer->file = -1;
     transfer->chunk_size = LUAGENT_READ_CHUNK;
+    transfer->paused = 0;
 
+    free(transfer->chunk);
+    transfer->chunk = NULL;
     free(transfer->path);
     transfer->path = NULL;
     free(transfer->tmp_path);
@@ -354,6 +357,78 @@ int transfer_handle_put_end(struct session *session, uint32_t req_id)
     return 0;
 }
 
+/*
+ * Feed the socket from the event loop instead of in one blocking burst.
+ *
+ * This was a plain while loop that read the whole file and queued every frame
+ * before returning to libuv.  Because it never yielded, on_write_done() never
+ * ran, so pending_write_bytes only ever grew -- meaning any file larger than
+ * LUAGENT_MAX_WRITE_QUEUE_BYTES tripped the queue cap and killed the session
+ * no matter how fast the peer was draining it.  Worse, on ReactOS that close
+ * lands on an open AFD SendComplete assertion and takes the whole machine down
+ * with it.
+ *
+ * So stop at the high-water mark and let on_write_done() call back once the
+ * queue has drained to the low mark, which is the flow control a spawned
+ * child's stdout already uses.  `paused` doubles as the re-entrancy guard: it
+ * is only set while we are stopped, so a drain callback that arrives from
+ * inside session_send_frame() below returns immediately.
+ */
+static int download_pump(struct session *session, struct transfer_state *transfer)
+{
+    uint32_t req_id = transfer->req_id;
+    uv_fs_t req;
+    int rc;
+
+    while (transfer->offset < transfer->total_size) {
+        uv_buf_t buf;
+        size_t to_read = transfer->chunk_size;
+
+        if (session->pending_write_bytes >= LUAGENT_WRITE_HIGH_WATER) {
+            transfer->paused = 1;
+            return 0;
+        }
+
+        if (transfer->total_size - transfer->offset < to_read) {
+            to_read = (size_t) (transfer->total_size - transfer->offset);
+        }
+
+        buf = uv_buf_init((char *) transfer->chunk, (unsigned int) to_read);
+        rc = uv_fs_read(NULL, &req, transfer->file, &buf, 1,
+            (int64_t) transfer->offset, NULL);
+        uv_fs_req_cleanup(&req);
+        if (rc <= 0) {
+            diag_count_transfer_abort(session);
+            transfer_abort(transfer);
+            session_send_error(session, req_id, "io_error", "read failed");
+            return -1;
+        }
+
+        if (session_send_frame(session, FRAME_GET_CHUNK, req_id,
+                transfer->chunk, (size_t) rc) != 0) {
+            diag_count_transfer_abort(session);
+            transfer_abort(transfer);
+            return -1;
+        }
+
+        transfer->offset += (uint64_t) rc;
+        transfer->last_progress_ms = util_now_ms();
+    }
+
+    transfer->paused = 0;
+    uv_fs_close(NULL, &req, transfer->file, NULL);
+    uv_fs_req_cleanup(&req);
+    transfer->file = -1;
+
+    session_send_text(session, FRAME_GET_END, req_id, "status=ok");
+    diag_count_transfer_complete(session);
+    diag_log(DIAG_LEVEL_INFO, "xfer", session, req_id,
+        "download complete path=%s bytes=%llu", transfer->path,
+        (unsigned long long) transfer->offset);
+    transfer_reset(transfer);
+    return 0;
+}
+
 int transfer_handle_get_begin(struct session *session, uint32_t req_id,
     const char *payload)
 {
@@ -363,7 +438,6 @@ int transfer_handle_get_begin(struct session *session, uint32_t req_id,
     char reply[256];
     int rc;
     uv_stat_t *statbuf;
-    unsigned char *chunk = NULL;
 
     if (transfer->active) {
         session_send_error(session, req_id, "io_error", "download already active");
@@ -430,54 +504,34 @@ int transfer_handle_get_begin(struct session *session, uint32_t req_id,
         return -1;
     }
 
-    chunk = (unsigned char *) malloc(transfer->chunk_size);
-    if (chunk == NULL) {
+    transfer->chunk = (unsigned char *) malloc(transfer->chunk_size);
+    if (transfer->chunk == NULL) {
         transfer_abort(transfer);
         session_send_error(session, req_id, "internal", "out of memory");
         return -1;
     }
 
-    while (transfer->offset < transfer->total_size) {
-        uv_buf_t buf;
-        size_t to_read = transfer->chunk_size;
+    return download_pump(session, transfer);
+}
 
-        if (transfer->total_size - transfer->offset < to_read) {
-            to_read = (size_t) (transfer->total_size - transfer->offset);
-        }
+void transfer_on_write_drained(struct session *session)
+{
+    struct transfer_state *transfer;
 
-        buf = uv_buf_init((char *) chunk, (unsigned int) to_read);
-        rc = uv_fs_read(NULL, &req, transfer->file, &buf, 1,
-            (int64_t) transfer->offset, NULL);
-        uv_fs_req_cleanup(&req);
-        if (rc <= 0) {
-            free(chunk);
-            diag_count_transfer_abort(session);
-            transfer_abort(transfer);
-            session_send_error(session, req_id, "io_error", "read failed");
-            return -1;
-        }
-
-        if (session_send_frame(session, FRAME_GET_CHUNK, req_id, chunk, (size_t) rc) != 0) {
-            free(chunk);
-            diag_count_transfer_abort(session);
-            transfer_abort(transfer);
-            return -1;
-        }
-
-        transfer->offset += (uint64_t) rc;
-        transfer->last_progress_ms = util_now_ms();
+    if (session == NULL || session->closed) {
+        return;
     }
 
-    free(chunk);
-    uv_fs_close(NULL, &req, transfer->file, NULL);
-    uv_fs_req_cleanup(&req);
-    transfer->file = -1;
+    transfer = &session->download;
+    if (!transfer->active || transfer->mode != TRANSFER_MODE_DOWNLOAD ||
+            !transfer->paused) {
+        return;
+    }
 
-    session_send_text(session, FRAME_GET_END, req_id, "status=ok");
-    diag_count_transfer_complete(session);
-    diag_log(DIAG_LEVEL_INFO, "xfer", session, req_id,
-        "download complete path=%s bytes=%llu", transfer->path,
-        (unsigned long long) transfer->offset);
-    transfer_reset(transfer);
-    return 0;
+    if (session->pending_write_bytes > LUAGENT_WRITE_LOW_WATER) {
+        return;
+    }
+
+    transfer->paused = 0;
+    download_pump(session, transfer);
 }

@@ -23,6 +23,10 @@ struct transfer_state {
     uint64_t offset;
     uint64_t last_progress_ms;
     size_t chunk_size;
+    /* Download only: the reusable read buffer, and whether we stopped feeding
+     * the socket because the write queue hit the high-water mark. */
+    unsigned char *chunk;
+    int paused;
     char *path;
     char *tmp_path;
 };
@@ -39,5 +43,6 @@ int transfer_handle_put_chunk(struct session *session, uint32_t req_id,
 int transfer_handle_put_end(struct session *session, uint32_t req_id);
 int transfer_handle_get_begin(struct session *session, uint32_t req_id,
     const char *payload);
+void transfer_on_write_drained(struct session *session);
 
 #endif
