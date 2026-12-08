@@ -45,14 +45,64 @@ Dependencies:
 
 - CMake 3.16+
 - libuv
-- Lua 5.3 or 5.4
+- Lua 5.3 or later
 
-Example:
+Native (host) build:
 
 ```bash
 cmake -S . -B build
 cmake --build build
 ```
+
+Cross to x86_64 Windows (UCRT) for ReactOS, using a quasi-msys2 UCRT64 root
+plus system clang + lld + mingw-w64 winapi headers:
+
+```bash
+cmake -S . -B build-wine -DCMAKE_TOOLCHAIN_FILE=cmake/clang-ucrt64.cmake
+cmake --build build-wine
+```
+
+`cmake/clang-ucrt64.cmake` accepts `-DUCRT64_ROOT=...`, `-DMINGW_SYSROOT=...`,
+`-DGCC_LIB_DIR=...` overrides for non-default paths.
+
+### The ReactOS "compat" build (this is what actually ships)
+
+The binary deployed to the ReactOS test machine as `system32\luagent.exe` is
+**not** the CMake `luagent` target. It is built from `compat_luagent.c`, a
+standalone Winsock + GDI implementation of the RXSH wire protocol with no libuv
+and no Lua, because the ReactOS builds we deploy to have an `IPHLPAPI.DLL` that
+is too old for the packaged libuv DLL. It serves `HELLO`, `PING`, and the
+`debug.stats`, `list`, `frame.hash`, and `frame.pulse` ops.
+
+```bash
+./build-compat.sh              # writes ./luagent.exe
+./build-compat.sh /tmp/out.exe # or an explicit path
+```
+
+### No console window
+
+Both the CMake target and the compat build are linked as PE **Subsystem 2
+(WINDOWS_GUI)**, not 3 (WINDOWS_CUI). The agent is started from an
+`HKLM\...\Run` value at logon on a machine whose screen is one of only two
+channels we can observe it through, and a console-subsystem image put a
+terminal window on that screen. Defining `main()` keeps `argv` working:
+mingw-w64 only pulls its `WinMain`-forwarding `crt0_w.o` when the program does
+not define `main()` itself, so `argv[1]` (the listen port) still arrives.
+
+The Run value must also name the `.exe` directly. Pointing it at a `.cmd`
+made `CreateProcess` fail with `STATUS_INVALID_IMAGE_NOT_MZ`, and ReactOS's
+kernel32 then re-launched it as `cmd /c ...`, which allocates a console of its
+own regardless of the subsystem. Both sources have to go.
+
+Because a GUI-subsystem process has no `stdout`/`stderr`:
+
+- `compat_luagent.c` never wrote to either. All of its diagnostics go through
+  `OutputDebugStringA`, delivered to the kernel debugger. Nothing is lost.
+- The CMake target's `diag_log` did write to `stderr`. On Windows it now
+  defaults `LUAGENT_LOG_FILE` to `luagent.log` next to the exe — the same file
+  `early_log()` uses — so the diagnostics land in a file instead of vanishing.
+  Setting `LUAGENT_LOG_FILE` explicitly still wins; setting it to the empty
+  string turns file logging off.
 
 ## Docs
 
