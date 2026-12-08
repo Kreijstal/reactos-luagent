@@ -54,6 +54,17 @@ target_compile_definitions(luagent PRIVATE _XOPEN_SOURCE=700)
 
 if (WIN32)
     target_link_libraries(luagent PRIVATE ws2_32 iphlpapi userenv dbghelp psapi)
+    # Link as PE Subsystem 2 (WINDOWS_GUI) so the loader never allocates a
+    # console window.  On the ReactOS test machine the agent is started from an
+    # HKLM\...\Run value at logon, and a console-subsystem image put a terminal
+    # on the screen -- which is one of only two channels we can observe the
+    # machine through.  main() and argv are unaffected: mingw-w64 only pulls
+    # its WinMain-forwarding crt0_w.o when the program does not define main(),
+    # so argv[1] (the listen port) still arrives normally.
+    #
+    # A GUI-subsystem process has no stdout/stderr, so diag.c falls back to a
+    # log file next to the exe when LUAGENT_LOG_FILE is unset -- see diag_init.
+    set_target_properties(luagent PROPERTIES WIN32_EXECUTABLE ON)
 endif ()
 
 if (LUAGENT_BUILD_TESTS)

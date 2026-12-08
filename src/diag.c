@@ -114,6 +114,48 @@ static void ensure_log_file(void)
     g_diag.file = fopen(g_diag.path, "a");
 }
 
+#ifdef _WIN32
+/* luagent is linked as a GUI-subsystem image (see CMakeLists.txt) so that no
+ * console window is allocated on the ReactOS test machine.  That also means
+ * the process has no stdout/stderr: the fputs(line, stderr) in diag_log goes
+ * nowhere.  To keep the diagnostics rather than silently dropping them, default
+ * the log file to luagent.log next to the exe -- the same file main.c's
+ * early_log() already appends to, so startup and runtime logging land together.
+ *
+ * LUAGENT_LOG_FILE still wins when set, and setting it to the empty string
+ * turns file logging off again.  Best-effort: on any failure we simply leave
+ * the path empty and fall back to OutputDebugStringA only. */
+static void default_log_path(char *out, size_t out_size)
+{
+    char path[MAX_PATH];
+    DWORD n;
+    char *slash;
+    size_t dir_len;
+
+    out[0] = '\0';
+    n = GetModuleFileNameA(NULL, path, sizeof(path));
+    if (n == 0 || n >= sizeof(path)) {
+        return;
+    }
+
+    slash = strrchr(path, '\\');
+    if (slash == NULL) {
+        slash = strrchr(path, '/');
+    }
+    if (slash == NULL) {
+        return;
+    }
+
+    dir_len = (size_t) (slash - path) + 1;
+    if (dir_len + sizeof("luagent.log") > out_size) {
+        return;
+    }
+
+    memcpy(out, path, dir_len);
+    memcpy(out + dir_len, "luagent.log", sizeof("luagent.log"));
+}
+#endif
+
 int diag_init(void)
 {
     const char *level_env;
@@ -130,6 +172,12 @@ int diag_init(void)
     if (file_env != NULL && file_env[0] != '\0') {
         util_snprintf(g_diag.path, sizeof(g_diag.path), "%s", file_env);
     }
+#ifdef _WIN32
+    else if (file_env == NULL) {
+        /* Unset -> default next to the exe.  Explicitly empty -> stay off. */
+        default_log_path(g_diag.path, sizeof(g_diag.path));
+    }
+#endif
     ensure_log_file();
     g_diag.initialized = 1;
     return 0;

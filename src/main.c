@@ -73,6 +73,31 @@ static int choose_bind_host(char *host, size_t host_size)
 }
 
 #ifdef _WIN32
+/* Lua scripts are installed beside luagent.exe under system32\lua.  A Run
+ * entry inherits Explorer's current directory, which is not guaranteed to be
+ * system32, so relative script paths must be anchored to the executable. */
+static int set_executable_directory(void)
+{
+    char path[MAX_PATH];
+    char *slash;
+    DWORD n = GetModuleFileNameA(NULL, path, sizeof(path));
+
+    if (n == 0 || n >= sizeof(path)) {
+        return -1;
+    }
+
+    slash = strrchr(path, '\\');
+    if (slash == NULL) {
+        slash = strrchr(path, '/');
+    }
+    if (slash == NULL) {
+        return -1;
+    }
+
+    *slash = '\0';
+    return SetCurrentDirectoryA(path) ? 0 : -1;
+}
+
 /* Writes a line to luagent.log alongside the running exe, so we can tell from
  * the host whether luagent reached main() at all — even when spawned detached
  * with no stdio. Path is resolved from GetModuleFileName so nothing is
@@ -102,6 +127,25 @@ static void early_log(const char *msg)
     WriteFile(h, msg, (DWORD) strlen(msg), &wrote, NULL);
     CloseHandle(h);
 }
+
+static LONG WINAPI luagent_unhandled_exception(EXCEPTION_POINTERS *ExceptionInfo)
+{
+    char msg[256];
+    DWORD code = 0;
+    void *address = NULL;
+
+    if (ExceptionInfo != NULL && ExceptionInfo->ExceptionRecord != NULL) {
+        code = ExceptionInfo->ExceptionRecord->ExceptionCode;
+        address = ExceptionInfo->ExceptionRecord->ExceptionAddress;
+    }
+
+    _snprintf(msg, sizeof(msg),
+              "luagent: unhandled exception code=0x%08lx address=%p\n",
+              (unsigned long) code, address);
+    msg[sizeof(msg) - 1] = '\0';
+    early_log(msg);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 #else
 static void early_log(const char *msg) { fputs(msg, stderr); }
 #endif
@@ -113,12 +157,27 @@ int main(int argc, char **argv)
     char logbuf[256];
     int rc;
 
+#ifdef _WIN32
+    SetUnhandledExceptionFilter(luagent_unhandled_exception);
+#endif
     early_log("luagent: entering main\n");
+
+#ifdef _WIN32
+    if (set_executable_directory() != 0) {
+        early_log("luagent: failed to set executable directory\n");
+        return 1;
+    }
+#endif
 
     if (argc > 1) {
         port = atoi(argv[1]);
         if (port <= 0) {
-            fprintf(stderr, "invalid port: %s\n", argv[1]);
+            /* early_log, not stderr: as a GUI-subsystem image this process has
+             * no stderr, and this is the one message that explains an instant
+             * silent exit. */
+            _snprintf(logbuf, sizeof(logbuf), "luagent: invalid port: %s\n", argv[1]);
+            logbuf[sizeof(logbuf) - 1] = '\0';
+            early_log(logbuf);
             return 1;
         }
     }
