@@ -209,7 +209,8 @@ int server_run(const char *bind_host, int port)
     diag_init();
 
     if (lua_engine_init(&state.lua) != 0) {
-        return -1;
+        diag_shutdown();
+        return SERVER_ERR_INIT;
     }
 
     rc = uv_tcp_init(state.loop, &state.listener);
@@ -218,7 +219,7 @@ int server_run(const char *bind_host, int port)
             "uv_tcp_init failed err=%s", uv_strerror(rc));
         lua_engine_close(&state.lua);
         diag_shutdown();
-        return -1;
+        return SERVER_ERR_INIT;
     }
     state.listener.data = &state;
 
@@ -228,7 +229,7 @@ int server_run(const char *bind_host, int port)
             "uv_ip4_addr failed err=%s", uv_strerror(rc));
         lua_engine_close(&state.lua);
         diag_shutdown();
-        return -1;
+        return SERVER_ERR_BIND;
     }
 
     rc = uv_tcp_bind(&state.listener, (const struct sockaddr *) &addr, 0);
@@ -312,7 +313,7 @@ int server_run(const char *bind_host, int port)
             "uv_tcp_bind failed err=%s", uv_strerror(rc));
         lua_engine_close(&state.lua);
         diag_shutdown();
-        return -1;
+        return SERVER_ERR_BIND;
     }
 
     rc = uv_listen((uv_stream_t *) &state.listener, 16, on_new_connection);
@@ -321,7 +322,9 @@ int server_run(const char *bind_host, int port)
             "uv_listen failed err=%s", uv_strerror(rc));
         lua_engine_close(&state.lua);
         diag_shutdown();
-        return -1;
+        /* libuv binds lazily on Windows: an address that cannot be bound is
+         * reported here, not by uv_tcp_bind. */
+        return SERVER_ERR_BIND;
     }
 
     diag_log(DIAG_LEVEL_INFO, "net", NULL, 0,
