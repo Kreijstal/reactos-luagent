@@ -10,20 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
-#include <windows.h>
-static void proc_debug_string(const char *message)
-{
-    OutputDebugStringA(message);
-    OutputDebugStringA("\n");
-}
-#else
-static void proc_debug_string(const char *message)
-{
-    (void) message;
-}
-#endif
-
 struct proc_read_ctx {
     struct session *session;
     struct proc_state *proc;
@@ -592,17 +578,14 @@ static int proc_spawn_common(struct session *session, uint32_t req_id,
     diag_count_process_spawn(session);
     diag_log(DIAG_LEVEL_INFO, "proc", session, req_id,
         "spawn path=%s proc_id=%u", path, (unsigned int) proc->proc_id);
-    proc_debug_string("luagent proc_spawn_common: entered");
 
     rc = uv_pipe_init(session->loop, &proc->stdout_pipe, 0);
-    proc_debug_string("luagent proc_spawn_common: after stdout uv_pipe_init");
     if (rc != 0) {
         proc_reset(proc);
         session_send_error(session, req_id, "spawn_failed", uv_strerror(rc));
         return -1;
     }
     rc = uv_pipe_init(session->loop, &proc->stderr_pipe, 0);
-    proc_debug_string("luagent proc_spawn_common: after stderr uv_pipe_init");
     if (rc != 0) {
         uv_close((uv_handle_t *) &proc->stdout_pipe, NULL);
         proc_reset(proc);
@@ -660,9 +643,7 @@ static int proc_spawn_common(struct session *session, uint32_t req_id,
     proc->options.stdio = proc->stdio;
 
     proc->process.data = session;
-    proc_debug_string("luagent proc_spawn_common: before uv_spawn");
     rc = uv_spawn(session->loop, &proc->process, &proc->options);
-    proc_debug_string("luagent proc_spawn_common: after uv_spawn");
     if (rc != 0) {
         free(stdout_ctx);
         free(stderr_ctx);
